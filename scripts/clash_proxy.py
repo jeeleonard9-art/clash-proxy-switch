@@ -11,7 +11,7 @@ clash_proxy.py — 检测本机 Clash 类客户端，并把选中的实例切换
     restore  按状态文件回滚到 ensure 之前的状态
     doctor   环境自检
 
-仅依赖 Python 标准库（3.8+）。机器可解析输出统一为单段 JSON（stdout）。
+仅依赖 Python 标准库（3.9+）。机器可解析输出统一为单段 JSON（stdout）。
 详细设计取舍见 ../references/design.md
 """
 
@@ -39,10 +39,23 @@ except ImportError:  # 非 Windows
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SKILL_DIR = Path(__file__).resolve().parent.parent
-STATE_DIR = Path.home() / ".workbuddy" / "state"
-STATE_FILE = STATE_DIR / "clash-proxy-state.json"
+
+
+def state_dir() -> Path:
+    """状态目录。可用 CLASH_PROXY_STATE_DIR 覆盖，便于测试隔离，避免污染真实家目录。"""
+    override = os.environ.get("CLASH_PROXY_STATE_DIR")
+    return Path(override) if override else (Path.home() / ".workbuddy" / "state")
+
+
+def state_file() -> Path:
+    return state_dir() / "clash-proxy-state.json"
+
+
+# 兼容旧测试/外部引用：导入时的默认路径。读写一律走 state_file()，以便响应环境变量。
+STATE_DIR = state_dir()
+STATE_FILE = state_file()
 
 # ---------------------------------------------------------------- 退出码
 EXIT_OK = 0
@@ -257,6 +270,105 @@ def is_core_like(name: str) -> bool:
     return any(h in name.lower() for h in CORE_HINTS)
 
 
+def public_controller(ctrl):
+    """对外输出的控制器信息：去掉 secret，避免进入 agent 日志。"""
+    if not ctrl:
+        return None
+    out = {}
+    for key in ("transport", "endpoint", "version", "meta", "pipe"):
+        if key in ctrl:
+            out[key] = ctrl[key]
+    return out
+
+
+def normalize_loopback_host(host):
+    """把控制器主机规范到本机回环；非回环地址返回 None（拒绝连接）。"""
+    raw = (host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    low = raw.lower()
+    if low in ("", "127.0.0.1", "localhost", "0.0.0.0", "::", "[::]"):
+        return "127.0.0.1"
+    if low == "::1":
+        return "::1"
+    if low.startswith("127."):
+        parts = low.split(".")
+        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            return raw
+    return None
+
+
+def format_http_host(host: str) -> str:
+    return f"[{host}]" if host and ":" in host and not host.startswith("[") else host
+
+
+def parse_tcp_endpoint(endpoint: str):
+    """解析 host:port / [ipv6]:port，失败返回 (None, None)。"""
+    ep = (endpoint or "").strip()
+    if not ep:
+        return None, None
+    if ep.startswith("["):
+        rb = ep.find("]")
+        if rb < 0:
+            return None, None
+        host = ep[1:rb]
+        rest = ep[rb + 1:]
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None, None
+        return host, int(rest[1:])
+    host, sep, port = ep.rpartition(":")
+    if not sep or not port.isdigit():
+        return None, None
+    return (host or "127.0.0.1"), int(port)
+
+
+def endpoint_error(endpoint):
+    """显式 --endpoint 的校验错误文案；合法则返回 None。"""
+    if not endpoint:
+        return None
+    if endpoint.startswith("pipe:"):
+        name = endpoint[5:]
+        if not name or any(c in name for c in "\\/\r\n"):
+            return "非法 --endpoint 管道名"
+        return None
+    host, port = parse_tcp_endpoint(endpoint)
+    if port is None:
+        return f"非法 --endpoint: {endpoint}（应为 host:port 或 pipe:<name>）"
+    if not normalize_loopback_host(host):
+        return "控制器地址必须是本机回环（127.0.0.1 / localhost / ::1），拒绝连接远程主机"
+    return None
+
+
+def _posix_argv0(args: str) -> str:
+    """从 ps args 还原可执行路径。macOS 上 Clash Verge.app 这类路径含空格，不能按第一个空白切开。"""
+    args = (args or "").strip()
+    if not args:
+        return ""
+    if args[0] in "\"'":
+        quote = args[0]
+        end = args.find(quote, 1)
+        if end > 1:
+            return args[1:end]
+    tokens = args.split()
+    first = tokens[0]
+    if not first.startswith("/") or len(tokens) == 1:
+        return first
+    if os.path.exists(first):
+        return first
+    acc = first
+    best_existing = None
+    best_bundle = first
+    for tok in tokens[1:]:
+        if tok.startswith("-"):
+            break
+        acc = acc + " " + tok
+        if os.path.exists(acc):
+            best_existing = acc
+        if ".app/" in acc or acc.endswith(".app"):
+            best_bundle = acc
+    return best_existing or best_bundle
+
+
 # ---------------------------------------------------------------- 探测：进程
 def scan_processes():
     """返回 [{pid, name, exe}]；exe 可能为 None（权限不足）。"""
@@ -288,9 +400,42 @@ def scan_processes():
                 procs.append({"pid": int(parts[1]) if parts[1].isdigit() else 0,
                               "name": parts[0], "exe": None})
         return procs
-    # POSIX：comm 在 Linux 上会被截断到 15 字符，改用 args 首个参数取 basename，
-    # 同时能拿到绝对路径（等价于 Windows 的 ExecutablePath）。
-    code, out = run_text(["ps", "-eo", "pid=,args="], timeout=10)
+    # Linux：/proc 能拿到未截断的 exe，且不受路径空格影响。
+    if not IS_MAC and Path("/proc").is_dir():
+        try:
+            pids = [ent for ent in os.listdir("/proc") if ent.isdigit()]
+        except OSError:
+            pids = []
+        for pid_str in pids:
+            pid = int(pid_str)
+            exe = None
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+                if exe.endswith(" (deleted)"):
+                    exe = exe[: -len(" (deleted)")]
+            except OSError:
+                exe = None
+            name = os.path.basename(exe) if exe else ""
+            if not name:
+                try:
+                    name = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                try:
+                    raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+                    argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+                    if argv0:
+                        name = os.path.basename(argv0) or name
+                        if argv0.startswith("/"):
+                            exe = argv0
+                except OSError:
+                    pass
+            if name:
+                procs.append({"pid": pid, "name": name, "exe": exe})
+        return procs
+
+    # macOS / 无 /proc 的 POSIX：comm 会截断，改用 args；路径含空格时拼回真实文件。
+    code, out = run_text(["ps", "-axo", "pid=,args="], timeout=10)
     for line in out.splitlines():
         line = line.strip()
         if not line:
@@ -299,7 +444,7 @@ def scan_processes():
         args = args.strip()
         if not pid_str.isdigit() or not args:
             continue
-        argv0 = args.split()[0]
+        argv0 = _posix_argv0(args)
         name = os.path.basename(argv0)
         exe = argv0 if argv0.startswith("/") else None
         procs.append({"pid": int(pid_str), "name": name, "exe": exe})
@@ -374,8 +519,9 @@ def _clash_like(name: str) -> bool:
     return any(k in low for k in ("clash", "mihomo", "verge", "nyanpasu"))
 
 
-# 名字里带这些的不是「已安装的客户端」，而是安装包/更新器/卸载器
-NOISE_HINTS = ("installer", "setup", "unins", "uninstall", "updater", "-update", "portable")
+# 名字里带这些的不是「已安装的客户端」，而是安装包/更新器/卸载器。
+# 注意：portable 是绿色版安装形态，目录扫描本来就要覆盖它，不能当噪声丢掉。
+NOISE_HINTS = ("installer", "setup", "unins", "uninstall", "updater", "-update")
 
 
 def _is_noise_exe(path) -> bool:
@@ -525,8 +671,21 @@ def config_dir_of(spec):
 
 
 # ---------------------------------------------------------------- 控制器 API
+class _NoRedirect(urlrequest.HTTPRedirectHandler):
+    """控制器只应在本机回环上应答；跟随跳转可能把请求带出本机。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HTTP_OPENER = urlrequest.build_opener(_NoRedirect)
+
+
 def http_json(host, port, path, secret=None, method="GET", body=None, timeout=2.0):
-    url = f"http://{host}:{port}{path}"
+    loopback = normalize_loopback_host(host)
+    if not loopback:
+        raise OSError(f"拒绝连接非回环控制器: {host}")
+    url = f"http://{format_http_host(loopback)}:{port}{path}"
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -535,14 +694,17 @@ def http_json(host, port, path, secret=None, method="GET", body=None, timeout=2.
     if secret:
         headers["Authorization"] = f"Bearer {secret}"
     req = urlrequest.Request(url, data=data, headers=headers, method=method)
-    with urlrequest.urlopen(req, timeout=timeout) as resp:
+    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
         raw = resp.read()
         return resp.status, (json.loads(raw) if raw else None)
 
 
 def port_is_open(host, port, timeout=0.4):
+    loopback = normalize_loopback_host(host)
+    if not loopback:
+        return False
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((loopback, port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -550,6 +712,11 @@ def port_is_open(host, port, timeout=0.4):
 
 def probe_controller(host, port, secrets):
     """GET /version 判定是否 Clash 控制器；返回 {endpoint, secret, version, meta} 或 None。"""
+    loopback = normalize_loopback_host(host)
+    if not loopback:
+        log(f"skip non-loopback controller host: {host}")
+        return None
+    host = loopback
     if not port_is_open(host, port):
         return None
     tried = []
@@ -559,7 +726,7 @@ def probe_controller(host, port, secrets):
             if status == 200 and isinstance(payload, dict) and "version" in payload:
                 return {
                     "transport": "tcp",
-                    "endpoint": f"{host}:{port}",
+                    "endpoint": f"{format_http_host(host)}:{port}",
                     "secret": secret or "",
                     "version": str(payload.get("version")),
                     "meta": bool(payload.get("meta")),
@@ -670,7 +837,9 @@ def ctrl_request(ctrl, method, path, body=None, timeout=4.0):
     if ctrl.get("transport") == "pipe":
         return pipe_request(ctrl["pipe"], method, path,
                             secret=ctrl.get("secret"), body=body, timeout=timeout)
-    host, _, port = ctrl["endpoint"].rpartition(":")
+    host, port = parse_tcp_endpoint(ctrl["endpoint"])
+    if port is None:
+        raise OSError(f"非法控制器地址: {ctrl.get('endpoint')}")
     return http_json(host or "127.0.0.1", int(port), path,
                      secret=ctrl.get("secret"), method=method, body=body, timeout=timeout)
 
@@ -743,23 +912,28 @@ def discover_controller(installs, deep=False, extra_endpoint=None, extra_secret=
         return list(dict.fromkeys([s for s in cand if s is not None]))
 
     if extra_endpoint:
+        err = endpoint_error(extra_endpoint)
+        if err:
+            log(err)
+            return None
         if extra_endpoint.startswith("pipe:"):
             return probe_pipe_controller(extra_endpoint[5:], secrets_of())
-        host, _, port = extra_endpoint.rpartition(":")
-        if not port.isdigit():
-            log(f"非法 --endpoint: {extra_endpoint}")
-            return None
-        return probe_controller(host or "127.0.0.1", int(port), secrets_of())
+        host, port = parse_tcp_endpoint(extra_endpoint)
+        loopback = normalize_loopback_host(host)
+        return probe_controller(loopback, int(port), secrets_of())
 
     # 1) 配置声明的 TCP 控制器
     for inst in installs:
         ec = (inst.get("config_info") or {}).get("external-controller", "")
         if ec:
-            host, _, port = ec.rpartition(":")
-            if port.isdigit():
-                hit = probe_controller(host or "127.0.0.1", int(port), secrets_of(inst))
+            host, port = parse_tcp_endpoint(ec if ":" in ec else f"127.0.0.1:{ec}")
+            loopback = normalize_loopback_host(host) if port is not None else None
+            if port is not None and loopback:
+                hit = probe_controller(loopback, int(port), secrets_of(inst))
                 if hit:
                     return hit
+            elif port is not None:
+                log(f"忽略非回环 external-controller: {ec}")
 
     # 2) 命名管道（Windows 独有，Verge 服务模式 / FlClash 的实际入口）
     for inst in installs:
@@ -1133,23 +1307,24 @@ def refresh_pids(inst):
 # ---------------------------------------------------------------- 状态文件
 def read_state():
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(state_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
 
 def write_state(state):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    path = state_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
     # 先写同目录下的 .tmp.<pid> 临时文件，再 os.replace 原子替换：
     # 避免进程被中断时留下半截 JSON，导致 restore 读到损坏状态。
-    tmp_file = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp.{os.getpid()}")
+    tmp_file = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     try:
         tmp_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
             os.chmod(tmp_file, 0o600)
         except OSError:
             pass
-        os.replace(tmp_file, STATE_FILE)
+        os.replace(tmp_file, path)
     finally:
         # 正常路径下 tmp 已被 replace 走；异常路径下尽力清理残留。
         try:
@@ -1213,6 +1388,9 @@ def cmd_detect(args):
 
 
 def cmd_status(args):
+    bad = endpoint_error(getattr(args, "endpoint", None))
+    if bad:
+        emit({"ok": False, "code": EXIT_ARGS, "message": bad}, EXIT_ARGS, args.pretty)
     installs = collect_installs(deep=args.deep)
     ctrl = discover_controller(installs, deep=args.deep,
                                extra_endpoint=args.endpoint, extra_secret=args.secret)
@@ -1230,7 +1408,7 @@ def cmd_status(args):
     emit({
         "ok": True, "code": EXIT_OK,
         "message": f"控制器可用，当前模式 {cfg.get('mode', 'unknown')}",
-        "controller": ctrl,
+        "controller": public_controller(ctrl),
         "mode": cfg.get("mode"),
         "mixed_port": cfg.get("mixed-port") or cfg.get("port"),
         "installs": [public_install(i) for i in installs],
@@ -1238,6 +1416,10 @@ def cmd_status(args):
 
 
 def cmd_ensure(args):
+    bad = endpoint_error(getattr(args, "endpoint", None))
+    if bad:
+        emit({"ok": False, "code": EXIT_ARGS, "degraded": True, "message": bad},
+             EXIT_ARGS, args.pretty)
     target_mode = args.mode
     installs = collect_installs(deep=args.deep)
 
@@ -1350,7 +1532,7 @@ def cmd_ensure(args):
             emit({
                 "ok": False, "code": EXIT_MODE_FAILED, "degraded": True,
                 "message": f"控制器可用但切换模式失败: {err}",
-                "attempts": attempts, "controller": ctrl, "previous_mode": previous_mode,
+                "attempts": attempts, "controller": public_controller(ctrl), "previous_mode": previous_mode,
                 "next_actions": ["检查 secret 是否与客户端配置一致", "在客户端界面上手动切到全局模式"],
             }, EXIT_MODE_FAILED, args.pretty)
 
@@ -1361,7 +1543,7 @@ def cmd_ensure(args):
         emit({
             "ok": False, "code": EXIT_MODE_FAILED, "degraded": True,
             "message": f"模式写入后校验不一致：期望 {target_mode}，实际 {mode_now}",
-            "attempts": attempts, "controller": ctrl,
+            "attempts": attempts, "controller": public_controller(ctrl),
         }, EXIT_MODE_FAILED, args.pretty)
 
     mixed_port = cfg_after.get("mixed-port") or cfg_after.get("port")
@@ -1407,7 +1589,7 @@ def cmd_ensure(args):
         "ok": True, "code": EXIT_OK,
         "message": f"已切换到 {mode_now} 模式" + ("（原本已是该模式）" if already else ""),
         "client": chosen["label"],
-        "controller": {k: ctrl[k] for k in ("endpoint", "version", "meta")},
+        "controller": public_controller(ctrl),
         "previous_mode": origin_mode,
         "mode_before_this_run": previous_mode,
         "mode": mode_now,
@@ -1416,7 +1598,7 @@ def cmd_ensure(args):
         "launched_now": bool(launched),
         "verify": verify,
         "attempts": attempts,
-        "state_file": str(STATE_FILE),
+        "state_file": str(state_file()),
         "next_actions": [
             "重试之前失败的网络请求一次",
             "任务结束后调用 off（或 restore）恢复原代理模式",
@@ -1455,7 +1637,18 @@ def terminate(pid):
         return False
 
 
+def _mode_matches(ctrl, target):
+    cfg = get_mode(ctrl) or {}
+    actual = cfg.get("mode")
+    if actual != target:
+        return False, f"回读模式不一致：期望 {target}，实际 {actual}"
+    return True, None
+
+
 def cmd_off(args):
+    bad = endpoint_error(getattr(args, "endpoint", None))
+    if bad:
+        emit({"ok": False, "code": EXIT_ARGS, "message": bad}, EXIT_ARGS, args.pretty)
     ctrl = discover_controller(collect_installs(), extra_endpoint=args.endpoint,
                                extra_secret=args.secret)
     if not ctrl:
@@ -1465,21 +1658,41 @@ def cmd_off(args):
     if not ok:
         emit({"ok": False, "code": EXIT_MODE_FAILED, "message": f"切换失败: {err}"},
              EXIT_MODE_FAILED, args.pretty)
-    emit({"ok": True, "code": EXIT_OK, "message": f"已切换到 {args.mode}", "controller": ctrl},
+    matched, mismatch = _mode_matches(ctrl, args.mode)
+    if not matched:
+        emit({"ok": False, "code": EXIT_MODE_FAILED, "message": mismatch,
+              "controller": public_controller(ctrl)}, EXIT_MODE_FAILED, args.pretty)
+    emit({"ok": True, "code": EXIT_OK, "message": f"已切换到 {args.mode}",
+          "mode": args.mode, "controller": public_controller(ctrl)},
          EXIT_OK, args.pretty)
 
 
 def cmd_restore(args):
     state = read_state()
+    path = state_file()
     if not state:
         emit({"ok": False, "code": EXIT_NO_STATE,
-              "message": f"没有状态文件 {STATE_FILE}，无法回滚"}, EXIT_NO_STATE, args.pretty)
-    ctrl = state.get("controller") or {}
+              "message": f"没有状态文件 {path}，无法回滚"}, EXIT_NO_STATE, args.pretty)
+    ctrl = dict(state.get("controller") or {})
     target = state.get("previous_mode") or "rule"
+    ok, err = False, "状态文件缺少控制器信息"
     if ctrl.get("endpoint"):
         ok, err = set_mode(ctrl, target)
-    else:
-        ok, err = False, "状态文件缺少控制器信息"
+        if ok:
+            matched, mismatch = _mode_matches(ctrl, target)
+            if not matched:
+                ok, err = False, mismatch
+    if not ok:
+        # 控制器可能已换端口/管道名（Verge 服务模式常见）；用落盘 secret 再探测一次。
+        fresh = discover_controller(collect_installs(), extra_secret=ctrl.get("secret") or None)
+        if fresh:
+            ok, err = set_mode(fresh, target)
+            if ok:
+                matched, mismatch = _mode_matches(fresh, target)
+                if not matched:
+                    ok, err = False, mismatch
+                else:
+                    ctrl = fresh
     closed = False
     if args.close and state.get("launched_by_us") and state.get("launched_pid"):
         closed = terminate(int(state["launched_pid"]))
@@ -1489,7 +1702,8 @@ def cmd_restore(args):
              EXIT_MODE_FAILED, args.pretty)
     emit({"ok": True, "code": EXIT_OK,
           "message": f"已恢复到 {target} 模式" + ("，并关闭由本工具启动的客户端" if closed else ""),
-          "restored_mode": target, "client_closed": closed}, EXIT_OK, args.pretty)
+          "restored_mode": target, "client_closed": closed,
+          "controller": public_controller(ctrl)}, EXIT_OK, args.pretty)
 
 
 def cmd_doctor(args):
@@ -1500,15 +1714,22 @@ def cmd_doctor(args):
     checks.append({"item": "clients_found", "ok": bool(installs),
                    "detail": [i["label"] for i in installs]})
     ctrl = discover_controller(installs, deep=True)
-    checks.append({"item": "controller", "ok": bool(ctrl), "detail": ctrl})
+    checks.append({"item": "controller", "ok": bool(ctrl), "detail": public_controller(ctrl)})
     if ctrl:
         cfg = get_mode(ctrl) or {}
         checks.append({"item": "mode", "ok": bool(cfg.get("mode")), "detail": cfg.get("mode")})
-    checks.append({"item": "state_file", "ok": bool(read_state()), "detail": str(STATE_FILE)})
+    path = state_file()
+    checks.append({"item": "state_file", "ok": bool(read_state()), "detail": str(path)})
     ok = all(c["ok"] for c in checks if c["item"] != "state_file")
-    emit({"ok": ok, "code": EXIT_OK if ok else EXIT_NO_CONTROLLER,
+    if ok:
+        code = EXIT_OK
+    elif not installs:
+        code = EXIT_NOT_FOUND
+    else:
+        code = EXIT_NO_CONTROLLER
+    emit({"ok": ok, "code": code,
           "message": "自检完成", "checks": checks,
-          "installs": [public_install(i) for i in installs]}, EXIT_OK, args.pretty)
+          "installs": [public_install(i) for i in installs]}, code, args.pretty)
 
 
 # ---------------------------------------------------------------- CLI

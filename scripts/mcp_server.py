@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 SERVER_NAME = "clash-proxy-switch"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.0.1"
 DEFAULT_PROTOCOL = "2024-11-05"
 CLI = Path(__file__).resolve().with_name("clash_proxy.py")
 CALL_TIMEOUT = 180
@@ -53,6 +53,9 @@ TOOLS = [
                             "description": "冷启动后等待控制器就绪的秒数"},
                 "verify": {"type": "boolean", "default": True,
                            "description": "是否验证代理出口连通性"},
+                "endpoint": {"type": "string",
+                             "description": "手工指定本机控制器 host:port 或 pipe:<name>，绕过自动探测"},
+                "secret": {"type": "string", "description": "控制器 secret"},
             },
             "additionalProperties": False,
         },
@@ -60,14 +63,27 @@ TOOLS = [
     {
         "name": "clash_proxy_status",
         "description": "查看本机 Clash 控制器的传输方式（tcp/pipe）、当前模式与混合端口，做任何决定前可先查。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "endpoint": {"type": "string",
+                             "description": "手工指定本机控制器 host:port 或 pipe:<name>"},
+                "secret": {"type": "string", "description": "控制器 secret"},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "clash_proxy_off",
         "description": "把代理模式切回 rule（规则）或 direct（直连），用于任务结束收尾。",
         "inputSchema": {
             "type": "object",
-            "properties": {"mode": {"type": "string", "enum": ["rule", "direct"], "default": "rule"}},
+            "properties": {
+                "mode": {"type": "string", "enum": ["rule", "direct"], "default": "rule"},
+                "endpoint": {"type": "string",
+                             "description": "手工指定本机控制器 host:port 或 pipe:<name>"},
+                "secret": {"type": "string", "description": "控制器 secret"},
+            },
             "additionalProperties": False,
         },
     },
@@ -98,28 +114,66 @@ def run_cli(args):
             proc.stderr.decode("utf-8", "replace"))
 
 
+def _append_controller_flags(args, arguments):
+    if arguments.get("endpoint"):
+        args += ["--endpoint", str(arguments["endpoint"])]
+    if arguments.get("secret"):
+        args += ["--secret", str(arguments["secret"])]
+    return args
+
+
+def _tool_error(message):
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
 def handle_tool_call(name, arguments):
-    arguments = arguments or {}
-    if name == "clash_proxy_ensure":
-        args = ["ensure", "--mode", str(arguments.get("mode") or "global"),
-                "--timeout", str(int(arguments.get("timeout") or 60))]
-        if arguments.get("client"):
-            args += ["--client", str(arguments["client"])]
-        if arguments.get("no_launch"):
-            args.append("--no-launch")
-        args.append("--verify" if arguments.get("verify", True) else "--no-verify")
-    elif name == "clash_proxy_status":
-        args = ["status"]
-    elif name == "clash_proxy_off":
-        args = ["off", "--mode", str(arguments.get("mode") or "rule")]
-    elif name == "clash_proxy_restore":
-        args = ["restore"] + (["--close"] if arguments.get("close") else [])
-    else:
-        return {"content": [{"type": "text", "text": f"未知工具: {name}"}], "isError": True}
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return _tool_error("arguments 必须是对象")
+    try:
+        if name == "clash_proxy_ensure":
+            mode = str(arguments.get("mode") or "global")
+            if mode not in ("global", "rule", "direct"):
+                return _tool_error(f"非法 mode: {mode}")
+            timeout_raw = arguments.get("timeout", 60)
+            if timeout_raw in (None, ""):
+                timeout_raw = 60
+            timeout = int(timeout_raw)
+            if timeout <= 0:
+                return _tool_error("timeout 必须是正整数")
+            args = ["ensure", "--mode", mode, "--timeout", str(timeout)]
+            if arguments.get("client"):
+                args += ["--client", str(arguments["client"])]
+            if arguments.get("no_launch"):
+                args.append("--no-launch")
+            verify = arguments.get("verify", True)
+            if not isinstance(verify, bool):
+                return _tool_error("verify 必须是布尔值")
+            args.append("--verify" if verify else "--no-verify")
+            _append_controller_flags(args, arguments)
+        elif name == "clash_proxy_status":
+            args = ["status"]
+            _append_controller_flags(args, arguments)
+        elif name == "clash_proxy_off":
+            mode = str(arguments.get("mode") or "rule")
+            if mode not in ("rule", "direct"):
+                return _tool_error(f"非法 mode: {mode}")
+            args = ["off", "--mode", mode]
+            _append_controller_flags(args, arguments)
+        elif name == "clash_proxy_restore":
+            close = arguments.get("close", False)
+            if not isinstance(close, bool):
+                return _tool_error("close 必须是布尔值")
+            args = ["restore"] + (["--close"] if close else [])
+        else:
+            return _tool_error(f"未知工具: {name}")
+    except (TypeError, ValueError) as exc:
+        return _tool_error(f"参数无效: {exc}")
 
     code, out, err = run_cli(args)
     if code == 124 or code == 127:
-        return {"content": [{"type": "text", "text": err or "执行失败"}], "isError": True}
+        return _tool_error(err or "执行失败")
     text = out.strip() or json.dumps({"ok": False, "code": code, "message": err.strip()[:400]},
                                      ensure_ascii=False)
     # 只有「参数/内部错误」算工具调用失败；10-15 是业务降级，交给模型读 JSON 决策
@@ -178,6 +232,7 @@ def main():
             result = dispatch(method, msg.get("params"))
             payload = {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except ValueError as exc:
+            # 未知方法 / 未知工具：保持 -32601，兼容现有测试与客户端
             payload = {"jsonrpc": "2.0", "id": msg_id,
                        "error": {"code": -32601, "message": str(exc)}}
         except Exception as exc:  # 任何异常都必须回包，否则客户端会一直等
