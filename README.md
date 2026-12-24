@@ -83,7 +83,7 @@ macOS / Linux 的代码路径（`.app` bundle 启动、`ps`/`lsof` 解析、XDG 
 
 ## CI 到底验证了什么
 
-`CI` 工作流在 **ubuntu / macos / windows × Python 3.9 / 3.12** 六种组合上跑 22 个测试：
+`CI` 工作流在 **ubuntu-24.04 / macos / windows × Python 3.9 / 3.12** 六种组合上跑测试：
 
 | 验证项 | 说明 |
 |---|---|
@@ -93,7 +93,8 @@ macOS / Linux 的代码路径（`.app` bundle 启动、`ps`/`lsof` 解析、XDG 
 | 噪声排除 | 安装包、更新器、`%TEMP%` 里的可执行文件不会被当成已安装客户端 |
 | 状态机 | mock 控制器上跑 `ensure → off → restore`，含幂等性与回读校验 |
 | 退出码 | 无客户端返回 10、显式端点失效返回 13、无状态文件返回 17 |
-| MCP 协议 | 握手、`tools/list`、`tools/call`、未知工具报错 |
+| MCP 协议 | 握手、`tools/list`、`tools/call`、未知工具报错、非法参数、经 MCP 走 mock 控制器切换/还原 |
+| 安全边界 | CLI/MCP/doctor 输出不含 secret；非回环 `--endpoint` 直接拒绝 |
 
 **CI 不能证明的**：它跑在没装任何 Clash 的干净 runner 上，用 mock 控制器代替真实客户端。
 「macOS 上能不能真的发现并启动 ClashX」只有真机能回答——这就是矩阵里那些 ⚠️ 的含义，
@@ -130,6 +131,7 @@ git clone https://github.com/<you>/clash-proxy-switch.git "%USERPROFILE%\.workbu
 
 Windows 把 `python3` 换成 `python`，路径用正斜杠或双反斜杠。
 暴露 4 个工具：`clash_proxy_ensure` / `clash_proxy_status` / `clash_proxy_off` / `clash_proxy_restore`。
+`ensure` / `status` / `off` 可选传入 `endpoint` 与 `secret`，语义与 CLI 的 `--endpoint` / `--secret` 相同。
 
 ### 方式三：纯命令行
 
@@ -196,7 +198,7 @@ python3 scripts/clash_proxy.py doctor            # 环境自检
 
 ## 安全边界
 
-- 只操作**本机回环**接口（`127.0.0.1`、命名管道），不连任何远程服务
+- 只操作**本机回环**接口（`127.0.0.1` / `localhost` / `::1`、命名管道），不连任何远程服务；JSON 输出不含控制器 secret
 - 只改 `mode`，**不改**系统代理、TUN、DNS、规则集、订阅
 - 不下载任何东西，不写入客户端配置文件
 - 幂等：重复调用无副作用；`restore` 可精确回到最初模式
@@ -212,7 +214,7 @@ python3 scripts/clash_proxy.py doctor            # 环境自检
 
 ## 开发与测试
 
-跑完整测试套件（22 个用例，不需要真实代理，也不需要装 Clash）：
+跑完整测试套件（不需要真实代理，也不需要装 Clash）：
 
 ```bash
 python -m unittest discover -s tests -v

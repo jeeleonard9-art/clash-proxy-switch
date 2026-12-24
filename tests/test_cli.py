@@ -18,6 +18,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -27,7 +28,18 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+# 测试状态写到临时目录，避免污染真实 ~/.workbuddy/state
+_STATE_TMP = tempfile.mkdtemp(prefix="clash-proxy-test-")
+os.environ["CLASH_PROXY_STATE_DIR"] = _STATE_TMP
+
 import clash_proxy as cp  # noqa: E402
+
+
+def _cli_env():
+    env = os.environ.copy()
+    env["CLASH_PROXY_STATE_DIR"] = _STATE_TMP
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
 
 
 def free_port() -> int:
@@ -50,7 +62,7 @@ def wait_port(port: int, timeout: float = 10.0) -> bool:
 def run_cli(args, timeout=120):
     """跑 CLI，返回 (exitcode, parsed_json_or_None, raw_stdout, stderr)。"""
     proc = subprocess.run([sys.executable, str(SCRIPTS / "clash_proxy.py")] + args,
-                          capture_output=True, timeout=timeout)
+                          capture_output=True, timeout=timeout, env=_cli_env())
     out = proc.stdout.decode("utf-8", "replace").strip()
     try:
         parsed = json.loads(out) if out else None
@@ -137,6 +149,8 @@ class TestAggregation(unittest.TestCase):
         self.assertTrue(cp._is_noise_exe("C:/Users/x/AppData/Local/Temp/clash-setup.exe"))
         self.assertTrue(cp._is_noise_exe("/opt/app/unins000.exe"))
         self.assertFalse(cp._is_noise_exe("/opt/clash-verge/clash-verge"))
+        self.assertFalse(cp._is_noise_exe("/opt/clash-verge/clash-verge-portable.exe"),
+                         "绿色版 portable 是合法安装形态，不应被当成安装包噪声")
 
 
 class TestCliAgainstMock(unittest.TestCase):
@@ -162,7 +176,7 @@ class TestCliAgainstMock(unittest.TestCase):
             cls.mock.kill()
 
     def setUp(self):
-        cp.STATE_FILE.unlink(missing_ok=True)
+        cp.state_file().unlink(missing_ok=True)
 
     def _endpoint(self):
         return ["--endpoint", f"127.0.0.1:{self.port}", "--secret", "test"]
@@ -173,6 +187,7 @@ class TestCliAgainstMock(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["mode"], "rule")
         self.assertEqual(data["controller"]["transport"], "tcp")
+        self.assertNotIn("secret", data["controller"], "status 输出不得泄露控制器 secret")
 
     def test_2_ensure_idempotent(self):
         code, data, raw, err = run_cli(["ensure", "--no-launch", "--no-verify"] + self._endpoint())
@@ -257,11 +272,17 @@ class TestZeroClientEnvironment(unittest.TestCase):
 
     def test_doctor_runs(self):
         code, data, raw, err = run_cli(["doctor"], timeout=300)
-        self.assertEqual(code, 0, f"doctor 失败: {err[:300]}")
+        self.assertIn(code, (0, cp.EXIT_NOT_FOUND, cp.EXIT_NO_CONTROLLER),
+                      f"doctor 异常退出 {code}: {err[:300]}")
+        self.assertIsNotNone(data, f"doctor 未输出合法 JSON: {raw[:300]}")
         self.assertIn("checks", data)
+        self.assertEqual(bool(data.get("ok")), code == 0,
+                         "doctor 的进程退出码必须与 JSON ok 字段一致")
+        dumped = json.dumps(data)
+        self.assertNotIn('"secret"', dumped, "doctor 输出不得包含 secret 字段")
 
     def test_missing_state_file(self):
-        cp.STATE_FILE.unlink(missing_ok=True)
+        cp.state_file().unlink(missing_ok=True)
         code, data, raw, err = run_cli(["restore"])
         self.assertEqual(code, cp.EXIT_NO_STATE, f"无状态文件应为 17: {raw} {err}")
 
@@ -272,7 +293,7 @@ class TestMcpServer(unittest.TestCase):
     def _session(self, messages):
         payload = "".join(json.dumps(m) + "\n" for m in messages).encode()
         proc = subprocess.run([sys.executable, str(SCRIPTS / "mcp_server.py")],
-                              input=payload, capture_output=True, timeout=180)
+                              input=payload, capture_output=True, timeout=180, env=_cli_env())
         lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
         return [json.loads(ln) for ln in lines]
 
@@ -364,6 +385,90 @@ class TestNonHttpPort(unittest.TestCase):
         finally:
             stop.set()
             srv.close()
+
+
+class TestSafetyAndCompat(unittest.TestCase):
+    """回环限制、路径空格、MCP 参数校验等健康检查补上的缺口。"""
+
+    def test_posix_argv0_keeps_spaces(self):
+        parsed = cp._posix_argv0(
+            "/Applications/Clash Verge.app/Contents/MacOS/Clash Verge --flag")
+        self.assertEqual(parsed, "/Applications/Clash Verge.app/Contents/MacOS/Clash Verge")
+
+    def test_loopback_normalization(self):
+        self.assertEqual(cp.normalize_loopback_host("localhost"), "127.0.0.1")
+        self.assertEqual(cp.normalize_loopback_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(cp.normalize_loopback_host("::1"), "::1")
+        self.assertIsNone(cp.normalize_loopback_host("8.8.8.8"))
+        self.assertIsNone(cp.normalize_loopback_host("example.com"))
+
+    def test_non_loopback_endpoint_rejected(self):
+        code, data, raw, err = run_cli(["status", "--endpoint", "8.8.8.8:9090"])
+        self.assertEqual(code, cp.EXIT_ARGS, f"非回环 endpoint 应为参数错误: {raw} {err}")
+        self.assertIn("回环", data["message"])
+
+    def test_mcp_rejects_bad_timeout(self):
+        payload = "".join(json.dumps(m) + "\n" for m in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "clash_proxy_ensure",
+                        "arguments": {"timeout": "nope", "verify": False, "no_launch": True}}},
+        ]).encode()
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "mcp_server.py")],
+                              input=payload, capture_output=True, timeout=60, env=_cli_env())
+        lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+        res = [json.loads(ln) for ln in lines]
+        self.assertEqual(len(res), 2)
+        result = res[1]["result"]
+        self.assertTrue(result.get("isError"), f"非法 timeout 应作为工具错误返回: {res[1]}")
+        self.assertIn("参数无效", result["content"][0]["text"])
+
+
+class TestMcpAgainstMock(unittest.TestCase):
+    """MCP 必须能把 endpoint/secret 传给 CLI，否则容器场景无法切模式。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = free_port()
+        cls.mock = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "mock_controller.py"),
+             "--port", str(cls.port), "--secret", "mcp-secret", "--mode", "rule"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not wait_port(cls.port):
+            cls.mock.kill()
+            raise unittest.SkipTest("mock 控制器未能在 10s 内启动")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.terminate()
+        try:
+            cls.mock.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.mock.kill()
+
+    def test_ensure_and_restore_via_mcp(self):
+        cp.state_file().unlink(missing_ok=True)
+        endpoint = f"127.0.0.1:{self.port}"
+        payload = "".join(json.dumps(m) + "\n" for m in [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "clash_proxy_ensure",
+                        "arguments": {"endpoint": endpoint, "secret": "mcp-secret",
+                                      "no_launch": True, "verify": False}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "clash_proxy_restore", "arguments": {}}},
+        ]).encode()
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "mcp_server.py")],
+                              input=payload, capture_output=True, timeout=60, env=_cli_env())
+        lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+        res = [json.loads(ln) for ln in lines]
+        self.assertEqual(len(res), 2, proc.stderr.decode("utf-8", "replace")[:300])
+        ensure = json.loads(res[0]["result"]["content"][0]["text"])
+        self.assertTrue(ensure["ok"], ensure)
+        self.assertEqual(ensure["mode"], "global")
+        self.assertNotIn("secret", ensure.get("controller") or {})
+        restore = json.loads(res[1]["result"]["content"][0]["text"])
+        self.assertTrue(restore["ok"], restore)
+        self.assertEqual(restore["restored_mode"], "rule")
 
 
 if __name__ == "__main__":

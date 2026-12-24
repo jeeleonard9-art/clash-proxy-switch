@@ -23,8 +23,6 @@ jobs:
       PYTHONIOENCODING: utf-8
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
-      # 强制 JavaScript actions 使用 Node 24，消除 Node 20 弃用警告
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -34,9 +32,9 @@ jobs:
         python: ["3.9", "3.12"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
 
@@ -81,7 +79,25 @@ jobs:
             echo "::error title=detect::干净 runner 上应返回 10（无客户端）或 0，实际 $code"
             exit 1
           fi
-          python scripts/clash_proxy.py doctor > /dev/null 2>&1 && echo "doctor OK"
+          python scripts/clash_proxy.py doctor > doctor.json 2>/dev/null
+          code=$?
+          echo "doctor exit code = $code"
+          python - <<'PY'
+          import json, sys
+          data = json.load(open("doctor.json", encoding="utf-8"))
+          if "checks" not in data:
+              print("::error title=doctor::doctor 未输出 checks")
+              sys.exit(1)
+          dumped = json.dumps(data)
+          if '"secret"' in dumped:
+              print("::error title=doctor::doctor 输出泄露了 secret 字段")
+              sys.exit(1)
+          print("doctor JSON ok, payload_ok=", data.get("ok"), "code=", data.get("code"))
+          PY
+          if [ "$code" != "0" ] && [ "$code" != "10" ] && [ "$code" != "13" ]; then
+            echo "::error title=doctor::干净 runner 上 doctor 应返回 0/10/13，实际 $code"
+            exit 1
+          fi
 
       - name: CLI 入口可用
         run: python scripts/clash_proxy.py --help
